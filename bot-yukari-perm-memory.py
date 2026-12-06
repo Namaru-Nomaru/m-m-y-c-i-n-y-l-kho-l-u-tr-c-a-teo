@@ -1,7 +1,12 @@
 """
 Yukari Yakumo - Discord bot (discord.py + Gemini + Vector Memory MongoDB/SQLite + Global Memory)
 Nhân vật: Yukari Yakumo (Touhou Project) — Youkai của ranh giới.
-Phiên bản 5.3.1: FIX toàn bộ lỗi logic/cú pháp trong 5.3.
+Phiên bản 5.6.0:
+- Hệ thống Emotion Evaluation VAD-I đa chiều, lưu trữ vĩnh viễn (MongoDB Atlas & SQLite).
+- Cơ chế Multi-Model Failover & Retry cho cả Đàm thoại (GEMINI_MODELS) và Thẩm định cảm xúc (JUDGE_MODELS).
+- Khóa chống xung đột theo người dùng (Per-User Async Lock).
+- Gom nhóm Slash Commands chuẩn cấu trúc Discord: /globalmem, /persona, /emotion_admin.
+- Bổ sung /status, /history, /sukima_mode và cải tiến /sync an toàn.
 """
 import os
 import re
@@ -17,9 +22,10 @@ import threading
 from array import array
 from collections import OrderedDict, deque
 from contextlib import asynccontextmanager, closing
+from dataclasses import dataclass, asdict
 from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from typing import Optional
+from typing import Optional, Literal
 
 import discord
 from discord import app_commands
@@ -28,8 +34,6 @@ from dotenv import load_dotenv
 
 from google import genai
 from google.genai import types
-
-
 
 load_dotenv()
 
@@ -65,7 +69,7 @@ def normalize_mentions(text: str) -> str:
 
 
 # ==============================================================================
-# CẤU HÌNH
+# CẤU HÌNH & BIẾN MÔI TRƯỜNG
 # ==============================================================================
 def _env_int(name: str, default: int) -> int:
     try:
@@ -101,6 +105,7 @@ def _parse_id_set(*env_names: str) -> set[str]:
 
 DISCORD_TOKEN = os.getenv("DISCORD_TOKEN")
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY")
+GEMINI_JUDGE_API_KEY = os.getenv("GEMINI_JUDGE_API_KEY") or GEMINI_API_KEY
 MONGO_URI = os.getenv("MONGO_URI")
 VECTOR_INDEX_NAME = os.getenv("VECTOR_INDEX_NAME", "vector_index")
 SQLITE_DB_PATH = os.getenv("SQLITE_DB_PATH", "yukari_memories.db")
@@ -115,10 +120,20 @@ NAMARU_USER_IDS: set[str] = _parse_id_set("NAMARU_USER_IDS", "NAMARU_USER_ID") o
 EMBEDDING_MODEL = os.getenv("EMBEDDING_MODEL", "gemini-embedding-001")
 EMBEDDING_DIM = _env_int("EMBEDDING_DIM", 0)
 
-_DEFAULT_MODELS = "gemini-3.5-flash-lite,gemini-3.1-flash-lite,gemini-3.6-flash,gemini-3.8-flash"
+# Cấu hình danh sách Model Chat chính
+_DEFAULT_MODELS = "gemini-2.5-flash,gemini-2.0-flash,gemini-1.5-flash"
 GEMINI_MODELS = [m.strip() for m in os.getenv("GEMINI_MODELS", _DEFAULT_MODELS).split(",") if m.strip()]
 if not GEMINI_MODELS:
     GEMINI_MODELS = [m.strip() for m in _DEFAULT_MODELS.split(",") if m.strip()]
+
+# Cấu hình danh sách Model Thẩm định cảm xúc (Judge Models Failover)
+_DEFAULT_JUDGE_MODELS = "gemini-2.5-flash,gemini-2.0-flash,gemini-1.5-flash"
+_env_judge_raw = os.getenv("GEMINI_JUDGE_MODELS") or os.getenv("GEMINI_JUDGE_MODEL") or _DEFAULT_JUDGE_MODELS
+JUDGE_MODELS = [m.strip() for m in _env_judge_raw.split(",") if m.strip()]
+if not JUDGE_MODELS:
+    JUDGE_MODELS = [m.strip() for m in _DEFAULT_JUDGE_MODELS.split(",") if m.strip()]
+
+JUDGE_TIMEOUT = _env_float("GEMINI_JUDGE_TIMEOUT", 25.0)
 _RETRIES_PER_MODEL = max(1, _env_int("GEMINI_RETRIES_PER_MODEL", 2))
 GEMINI_TIMEOUT = _env_float("GEMINI_TIMEOUT", 35.0)
 
@@ -150,7 +165,7 @@ RATE_BACKOFF_SEC = _env_int("GLOBAL_BACKOFF_SEC", 600)
 LOGIN_BACKOFF_SEC = _env_int("LOGIN_BACKOFF_SEC", 900)
 DISCORD_PROXY = os.getenv("DISCORD_PROXY") or None
 
-PERSONA_MAX_CHARS = _env_int("PERSONA_MAX_CHARS", 1500)
+PERSONA_MAX_CHARS = _env_int("PERSONA_MAX_CHARS", 60000)
 PERSONA_CACHE_TTL_SEC = _env_int("PERSONA_CACHE_TTL_SEC", 300)
 PROMPT_OPERATIONAL = _env_int("PROMPT_OPERATIONAL", 0) != 0
 
@@ -183,25 +198,321 @@ MSG_ERROR = "...Khe hở có chút trục trặc, để ta xem lại đã… hmm
 use_mongo = False
 memories_collection = None
 custom_prompts_collection = None
+emotions_collection = None
 _atlas_disabled_until = 0.0
 
+sleeping_channels: set[int] = set()
 
-def _make_ai_client() -> Optional[genai.Client]:
-    if not GEMINI_API_KEY:
-        log.warning("⚠️ GEMINI_API_KEY trống — bot sẽ không gọi được Gemini.")
+
+def _make_ai_client(api_key: Optional[str]) -> Optional[genai.Client]:
+    if not api_key:
         return None
     try:
-        return genai.Client(api_key=GEMINI_API_KEY)
+        return genai.Client(api_key=api_key)
     except Exception as e:
         log.error("❌ Không khởi tạo được Gemini client: %s", e)
         return None
 
 
-ai: Optional[genai.Client] = _make_ai_client()
+ai: Optional[genai.Client] = _make_ai_client(GEMINI_API_KEY)
+ai_judge: Optional[genai.Client] = _make_ai_client(GEMINI_JUDGE_API_KEY)
 
 
 # ==============================================================================
-# TIỆN ÍCH
+# KHÓA ĐỒNG THỜI THEO USER (PER-USER ASYNC LOCK)
+# ==============================================================================
+_user_locks: dict[str, asyncio.Lock] = {}
+_locks_guard = threading.Lock()
+
+
+def get_user_lock(user_id: str) -> asyncio.Lock:
+    with _locks_guard:
+        if user_id not in _user_locks:
+            _user_locks[user_id] = asyncio.Lock()
+        return _user_locks[user_id]
+
+
+# ==============================================================================
+# HỆ THỐNG EMOTION EVALUATION (VAD-I + PERSISTENCE)
+# ==============================================================================
+@dataclass
+class EmotionScore:
+    valence: float     # [-1.0: Thù địch/Tiêu cực -> 0.0: Trung lập -> +1.0: Thiện cảm/Ấm áp]
+    arousal: float     # [ 0.0: Thờ ơ/Uể oải     -> 0.5: Bình thường -> 1.0: Kích động/Căng thẳng]
+    dominance: float   # [-1.0: Đối phương lép vế -> 0.0: Ngang hàng  -> +1.0: Đối phương lấn lướt]
+    intimacy: float    # [ 0.0: Đề phòng/Xa cách  -> 0.5: Quen biết   -> 1.0: Ruột thịt/Gắn bó]
+    primary_tone: str  # Nhãn sắc thái chính
+    summary: str       # Diễn giải ngắn gọn về tương quan
+
+    def clamp(self):
+        self.valence = max(-1.0, min(1.0, float(self.valence)))
+        self.arousal = max(0.0, min(1.0, float(self.arousal)))
+        self.dominance = max(-1.0, min(1.0, float(self.dominance)))
+        self.intimacy = max(0.0, min(1.0, float(self.intimacy)))
+        return self
+
+
+def get_default_emotion(user_id: str) -> EmotionScore:
+    uid_str = str(user_id)
+    if uid_str in NAMARU_USER_IDS:
+        return EmotionScore(
+            valence=0.75, arousal=0.35, dominance=-0.1, intimacy=0.95,
+            primary_tone="affectionate_teasing",
+            summary="Namaru — người đặc biệt quan tâm, thân mật sâu sắc, xưng hô mẹ-con.",
+        )
+    if int(uid_str) in OWNER_IDS if uid_str.isdigit() else False:
+        return EmotionScore(
+            valence=0.65, arousal=0.30, dominance=0.0, intimacy=0.85,
+            primary_tone="protective_motherly",
+            summary="Chủ nhân/Con trai hợp lệ — quý trọng, gắn bó gia đình, che chở ngầm.",
+        )
+    return EmotionScore(
+        valence=0.10, arousal=0.20, dominance=0.20, intimacy=0.15,
+        primary_tone="mysterious_detached",
+        summary="Khách vãng lai Gensokyo — giữ khoảng cách ranh giới, ung dung, trêu chọc từ trên cao.",
+    )
+
+
+user_emotions: dict[str, EmotionScore] = {}
+
+
+def _db_save_emotion(uid_str: str, score: EmotionScore):
+    now_iso = _ts_sqlite(datetime.now(timezone.utc))
+    if use_mongo and emotions_collection is not None:
+        try:
+            doc = asdict(score)
+            doc["updated_at"] = now_iso
+            emotions_collection.replace_one({"_id": uid_str}, {"_id": uid_str, **doc}, upsert=True)
+            return
+        except Exception as e:
+            log.warning("⚠️ Lỗi lưu cảm xúc vào MongoDB (%s), fallback SQLite.", e)
+
+    try:
+        with closing(_sqlite_connect()) as conn:
+            with conn:
+                conn.execute("""
+                    INSERT OR REPLACE INTO user_emotions 
+                    (user_id, valence, arousal, dominance, intimacy, primary_tone, summary, updated_at)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                """, (uid_str, score.valence, score.arousal, score.dominance, score.intimacy,
+                      score.primary_tone, score.summary, now_iso))
+    except Exception as e:
+        log.warning("⚠️ Lỗi lưu cảm xúc vào SQLite: %s", e)
+
+
+def _db_load_emotion(uid_str: str) -> Optional[EmotionScore]:
+    if use_mongo and emotions_collection is not None:
+        try:
+            doc = emotions_collection.find_one({"_id": uid_str})
+            if doc:
+                return EmotionScore(
+                    valence=float(doc.get("valence", 0.0)),
+                    arousal=float(doc.get("arousal", 0.5)),
+                    dominance=float(doc.get("dominance", 0.0)),
+                    intimacy=float(doc.get("intimacy", 0.0)),
+                    primary_tone=str(doc.get("primary_tone", "normal")),
+                    summary=str(doc.get("summary", "")),
+                ).clamp()
+        except Exception as e:
+            log.warning("⚠️ Lỗi đọc cảm xúc từ MongoDB: %s", e)
+
+    try:
+        with closing(_sqlite_connect()) as conn:
+            row = conn.execute(
+                "SELECT valence, arousal, dominance, intimacy, primary_tone, summary FROM user_emotions WHERE user_id = ?",
+                (uid_str,)
+            ).fetchone()
+            if row:
+                return EmotionScore(
+                    valence=float(row[0]),
+                    arousal=float(row[1]),
+                    dominance=float(row[2]),
+                    intimacy=float(row[3]),
+                    primary_tone=str(row[4]),
+                    summary=str(row[5]),
+                ).clamp()
+    except Exception as e:
+        log.warning("⚠️ Lỗi đọc cảm xúc từ SQLite: %s", e)
+    return None
+
+
+def get_user_emotion(user_id: str) -> EmotionScore:
+    uid_str = str(user_id)
+    if uid_str in user_emotions:
+        return user_emotions[uid_str]
+
+    loaded = _db_load_emotion(uid_str)
+    if loaded is not None:
+        user_emotions[uid_str] = loaded
+        return loaded
+
+    default_score = get_default_emotion(uid_str)
+    user_emotions[uid_str] = default_score
+    _db_save_emotion(uid_str, default_score)
+    return default_score
+
+
+def set_user_emotion(user_id: str, score: EmotionScore):
+    uid_str = str(user_id)
+    clamped = score.clamp()
+    user_emotions[uid_str] = clamped
+    _db_save_emotion(uid_str, clamped)
+
+
+def reset_user_emotion(user_id: str):
+    uid_str = str(user_id)
+    default_score = get_default_emotion(uid_str)
+    user_emotions[uid_str] = default_score
+    _db_save_emotion(uid_str, default_score)
+    log.info("🎭 Đã reset emotion_score của %s về ngưỡng chuẩn.", uid_str)
+
+
+def format_emotion_guidance(score: EmotionScore) -> str:
+    guidance = []
+    if score.valence <= -0.4:
+        guidance.append("Thái độ lạnh lùng, sắc bén, thu hẹp khe hở; thể hiện ranh giới ngăn cách rõ ràng, không nuông chiều.")
+    elif score.valence >= 0.5:
+        guidance.append("Sắc thái ấm áp kín đáo đằng sau chiếc quạt, thoải mái trêu đùa nhưng toát lên vẻ chở che.")
+    else:
+        guidance.append("Thái độ thong thả, trung tính, nói chuyện nước đôi, ẩn hiện khó lường.")
+
+    if score.arousal >= 0.7:
+        guidance.append("Đối phương đang khẩn trương, kích động hoặc hoảng loạn: bỏ bớt vẻ đùa cợt lười nhác, tập trung xử lý vấn đề chuẩn xác.")
+    else:
+        guidance.append("Giữ dáng vẻ nhàn nhã, uể oải như vừa thức giấc xuân, không vội vã.")
+
+    if score.dominance >= 0.5:
+        guidance.append("Đối phương có biểu hiện khiêu khích hoặc muốn lấn lướt: không chịu lép vế, dùng sự uyên thâm và uy áp hiền giả ngầm đè bẹp sự xấc xược.")
+    elif score.dominance <= -0.5:
+        guidance.append("Đối phương đang khẩn khoản, yếu thế hoặc tổn thương: ban phát sự độ lượng bề trên, dẫn lối qua khe hở.")
+
+    if score.intimacy >= 0.7:
+        guidance.append("Quan hệ thân thuộc ruột thịt/gắn kết cao: xưng hô tự nhiên, nhắc chuyện thân quen, không khách sáo.")
+    elif score.intimacy <= 0.25:
+        guidance.append("Khoảng cách xa lạ: giữ phép lịch thiệp nhưng xa cách tuyệt đối, nhắc nhở về ranh giới giữa người và Youkai.")
+
+    rules_str = "\n".join(f"  • {g}" for g in guidance)
+    return f"""<emotion_evaluation>
+[Arxiv VAD & Relational Dynamics Metric]:
+- Valence (Thiện chí): {score.valence:+.2f} (Từ -1.0 thù địch đến +1.0 ấm áp)
+- Arousal (Cường độ kích hoạt): {score.arousal:.2f} (Từ 0.0 uể oải đến 1.0 kích động)
+- Dominance (Vị thế người dùng): {score.dominance:+.2f} (Từ -1.0 cầu xin đến +1.0 áp đảo)
+- Intimacy (Độ gắn kết): {score.intimacy:.2f} (Từ 0.0 xa cách đến 1.0 tri kỷ/ruột thịt)
+- Sắc thái chính: {score.primary_tone}
+- Nhận định động thái: {score.summary}
+
+[Chỉ dẫn điều hướng ngữ điệu phản hồi]:
+{rules_str}
+</emotion_evaluation>"""
+
+
+_JUDGE_SYSTEM_PROMPT = """Bạn là một Chuyên gia Thẩm định Cảm xúc Hội thoại (Conversational Affective Judge) theo chuẩn nghiên cứu arXiv về Dimensional Affective Modeling (Mehrabian-Russell VAD + Dyadic Relational Dynamics).
+Nhiệm vụ của bạn là đánh giá tương quan cảm xúc, thái độ và vị thế giữa NGƯỜI DÙNG (User) và YUKARI YAKUMO (Youkai của ranh giới).
+
+Bạn phải chấm điểm 4 chiều độc lập:
+1. valence: [-1.0 đến +1.0] (Mức độ thiện cảm/tích cực của user đối với Yukari. Âm = thù địch, xúc phạm; 0 = trung lập; Dương = quý trọng, thân ái).
+2. arousal: [0.0 đến 1.0] (Mức độ kích động/khẩn trương của user. 0.0 = bình thản, uể oải; 0.5 = thông thường; 1.0 = bùng nổ giận dữ hoặc phấn khích).
+3. dominance: [-1.0 đến +1.0] (Vị thế quyền lực của user. Âm = phục tùng, cầu xin; 0 = bình đẳng; Dương = ra lệnh, khiêu khích, muốn lấn át Yukari).
+4. intimacy: [0.0 đến 1.0] (Mức độ gắn bó, gần gũi. 0.0 = người lạ, khách sáo; 1.0 = ruột thịt, mẹ-con, tri kỷ không có khoảng cách).
+
+ĐẦU RA BẮT BUỘC LÀ MỘT ĐỐI TƯỢNG JSON DUY NHẤT (không bọc trong markdown code block, không giải thích ngoài JSON):
+{
+  "valence": float,
+  "arousal": float,
+  "dominance": float,
+  "intimacy": float,
+  "primary_tone": "chuỗi ngắn tóm tắt sắc thái",
+  "summary": "nhận xét ngắn 1 câu về thái độ tương quan"
+}"""
+
+
+async def evaluate_emotion_async(user_id: str, channel_id: str, user_text: str, reply_text: str):
+    """Đánh giá cảm xúc bất đồng bộ, tự động chuyển đổi qua danh sách JUDGE_MODELS khi gặp lỗi."""
+    judge_client = ai_judge or ai
+    if judge_client is None:
+        return
+
+    uid_str = str(user_id)
+    current = get_user_emotion(uid_str)
+    user_ref = user_identity(uid_str)
+
+    input_payload = (
+        f"LỊCH SỬ ĐIỂM HIỆN TẠI: {json.dumps(asdict(current), ensure_ascii=False)}\n\n"
+        f"LƯỢT HỘI THOẠI VỪA DIỄN RA:\n"
+        f"[{user_ref}]: {user_text}\n"
+        f"[Yukari]: {reply_text}\n\n"
+        f"Hãy xuất JSON đánh giá cảm xúc mới của người dùng trong tương quan với Yukari:"
+    )
+
+    config = types.GenerateContentConfig(
+        system_instruction=_JUDGE_SYSTEM_PROMPT,
+        temperature=0.2,
+        response_mime_type="application/json",
+    )
+
+    raw_json: Optional[str] = None
+    successful_model: str = ""
+
+    for model_name in JUDGE_MODELS:
+        for attempt in range(_RETRIES_PER_MODEL):
+            try:
+                resp = await asyncio.wait_for(
+                    judge_client.aio.models.generate_content(
+                        model=model_name,
+                        contents=input_payload,
+                        config=config,
+                    ),
+                    timeout=JUDGE_TIMEOUT,
+                )
+                if resp and resp.text and resp.text.strip():
+                    raw_json = resp.text.strip()
+                    successful_model = model_name
+                    break
+            except asyncio.TimeoutError:
+                log.warning("⚖️ Judge model %s quá hạn (%ss), chuyển model kế tiếp.", model_name, JUDGE_TIMEOUT)
+                break
+            except Exception as e:
+                kind = _classify_gemini_error(e)
+                log.warning("⚖️ Judge model %s lỗi (%s): %s", model_name, kind, str(e)[:150])
+                if kind == "retry" and attempt + 1 < _RETRIES_PER_MODEL:
+                    await asyncio.sleep(1.0)
+                    continue
+                break
+        if raw_json:
+            break
+
+    if not raw_json:
+        log.warning("⚠️ Không thể thẩm định cảm xúc cho %s: toàn bộ danh sách JUDGE_MODELS đều thất bại.", user_ref)
+        return
+
+    try:
+        data = json.loads(raw_json)
+        new_v = float(data.get("valence", current.valence))
+        new_a = float(data.get("arousal", current.arousal))
+        new_d = float(data.get("dominance", current.dominance))
+        new_i = float(data.get("intimacy", current.intimacy))
+
+        ALPHA = 0.45
+        smoothed = EmotionScore(
+            valence=current.valence * (1 - ALPHA) + new_v * ALPHA,
+            arousal=current.arousal * (1 - ALPHA) + new_a * ALPHA,
+            dominance=current.dominance * (1 - ALPHA) + new_d * ALPHA,
+            intimacy=current.intimacy * (1 - ALPHA) + new_i * ALPHA,
+            primary_tone=str(data.get("primary_tone", current.primary_tone)),
+            summary=str(data.get("summary", current.summary)),
+        ).clamp()
+
+        set_user_emotion(uid_str, smoothed)
+        log.info(
+            "🎭 [Emotion Update] %s: V=%.2f, A=%.2f, D=%.2f, I=%.2f | Tone: %s (qua %s)",
+            user_ref, smoothed.valence, smoothed.arousal, smoothed.dominance, smoothed.intimacy, smoothed.primary_tone, successful_model
+        )
+    except Exception as e:
+        log.warning("⚠️ Lỗi parse JSON cảm xúc từ %s: %s | Dữ liệu thô: %s", successful_model, e, raw_json[:120])
+
+
+# ==============================================================================
+# TIỆN ÍCH HỆ THỐNG
 # ==============================================================================
 def cosine_similarity(vec_a: list[float], vec_b: list[float]) -> float:
     if not vec_a or not vec_b or len(vec_a) != len(vec_b):
@@ -251,7 +562,7 @@ def spawn(coro) -> asyncio.Task:
 
 
 # ==============================================================================
-# SPLIT REPLY
+# SPLIT VĂN BẢN DISCORD
 # ==============================================================================
 def _count_single_stars(text: str) -> int:
     count, i = 0, 0
@@ -270,7 +581,6 @@ def _safe_cut_position(text: str, limit: int) -> int:
         return len(text)
 
     window = text[:limit]
-
     last_open = window.rfind("<@")
     if last_open != -1 and window.find(">", last_open) == -1:
         window = window[:last_open]
@@ -357,7 +667,7 @@ async def _send_chunk_with_retry(
 
 
 # ==============================================================================
-# DATABASE
+# CƠ SỞ DỮ LIỆU
 # ==============================================================================
 def _sqlite_connect() -> sqlite3.Connection:
     return sqlite3.connect(SQLITE_DB_PATH, timeout=10)
@@ -405,6 +715,18 @@ def init_sqlite():
                         updated_at TEXT
                     )
                 """)
+                conn.execute("""
+                    CREATE TABLE IF NOT EXISTS user_emotions (
+                        user_id TEXT PRIMARY KEY,
+                        valence REAL,
+                        arousal REAL,
+                        dominance REAL,
+                        intimacy REAL,
+                        primary_tone TEXT,
+                        summary TEXT,
+                        updated_at TEXT
+                    )
+                """)
                 if MEMORY_RETENTION_DAYS > 0:
                     cutoff = datetime.now(timezone.utc) - timedelta(days=MEMORY_RETENTION_DAYS)
                     conn.execute(
@@ -417,7 +739,7 @@ def init_sqlite():
 
 
 def init_mongo():
-    global use_mongo, memories_collection, custom_prompts_collection
+    global use_mongo, memories_collection, custom_prompts_collection, emotions_collection
     if not MONGO_URI:
         return
     try:
@@ -426,8 +748,9 @@ def init_mongo():
         client.admin.command("ping")
         memories_collection = client[MONGO_DB_NAME]["vector_memories"]
         custom_prompts_collection = client[MONGO_DB_NAME]["custom_prompts"]
+        emotions_collection = client[MONGO_DB_NAME]["user_emotions"]
         use_mongo = True
-        log.info("✅ Đã kết nối thành công MongoDB Atlas! Ký ức Vector sẽ được lưu vĩnh viễn trên đám mây.")
+        log.info("✅ Đã kết nối thành công MongoDB Atlas! Ký ức & Cảm xúc sẽ được lưu vĩnh viễn trên đám mây.")
     except Exception as e:
         log.warning("⚠️ Không thể kết nối MongoDB (%s), chuyển sang chế độ SQLite cục bộ.", e)
         use_mongo = False
@@ -442,11 +765,11 @@ def init_mongo():
                 name="ttl_timestamp",
             )
     except Exception as e:
-        log.warning("ℹ️ Không tạo được index MongoDB (có thể đã tồn tại với tùy chọn khác): %s", e)
+        log.warning("ℹ️ Không tạo được index MongoDB: %s", e)
 
 
 # ==============================================================================
-# GEMINI
+# GEMINI API & ERROR CLASSIFICATION
 # ==============================================================================
 _ai_sem: Optional[asyncio.Semaphore] = None
 
@@ -546,7 +869,7 @@ async def get_embedding(text: str, task_type: str = "RETRIEVAL_DOCUMENT") -> lis
 
 
 # ==============================================================================
-# VECTOR STORE
+# VECTOR STORE & RETRIEVAL
 # ==============================================================================
 def _build_memory_text(user_id: str, user_text: str, reply_text: str) -> str:
     return f"{user_identity(user_id)}: {user_text}\nYukari: {reply_text}"
@@ -555,7 +878,6 @@ def _build_memory_text(user_id: str, user_text: str, reply_text: str) -> str:
 async def store_context_memory(user_id: str, channel_id: str, user_text: str, reply_text: str):
     user_clean = user_text.strip()
     if len(user_clean) < MEMORY_MIN_CHARS or user_clean.startswith(("!", "/")):
-        log.info("💾 Bỏ qua lưu ký ức: tin nhắn quá ngắn hoặc là câu lệnh.")
         return
 
     reply_clean = reply_text.strip()
@@ -567,11 +889,9 @@ async def store_context_memory(user_id: str, channel_id: str, user_text: str, re
 
     vector = await get_embedding(memory_text, task_type="RETRIEVAL_DOCUMENT")
     if not vector:
-        log.warning("💾 Không tạo được embedding nên chưa lưu ký ức lượt này.")
         return
 
     now = datetime.now(timezone.utc)
-
     if use_mongo and memories_collection is not None:
         record = {
             "user_id": str(user_id),
@@ -680,9 +1000,7 @@ async def _search_mongo(query_vector, user_id, channel_id, min_date, top_k, thre
                 return matched
         except Exception as e:
             _atlas_disabled_until = time.monotonic() + ATLAS_RETRY_SEC
-            log.info(
-                "ℹ️ Atlas $vectorSearch lỗi: %s. Dùng Cosine thủ công, thử lại sau %ss.", e, ATLAS_RETRY_SEC,
-            )
+            log.info("ℹ️ Atlas $vectorSearch lỗi: %s. Dùng Cosine thủ công, thử lại sau %ss.", e, ATLAS_RETRY_SEC)
 
     def _cosine_search():
         cond = {"user_id": user_id}
@@ -795,8 +1113,7 @@ async def _sqlite_retention_loop():
 
             removed = await asyncio.to_thread(_prune)
             if removed:
-                log.info("🧹 Prune SQLite định kỳ: đã xóa %d bản ghi cũ hơn %d ngày.",
-                         removed, MEMORY_RETENTION_DAYS)
+                log.info("🧹 Prune SQLite định kỳ: đã xóa %d bản ghi cũ hơn %d ngày.", removed, MEMORY_RETENTION_DAYS)
         except asyncio.CancelledError:
             return
         except Exception as e:
@@ -912,7 +1229,6 @@ async def get_embeddings_batch(texts: list) -> list:
     if len(vectors) == len(texts):
         return vectors
 
-    log.warning("Embedding hàng loạt trả %d/%d vector, chuyển sang nhúng từng đoạn.", len(vectors), len(texts))
     singles = []
     for t in texts:
         vec = await get_embedding(t, task_type="RETRIEVAL_DOCUMENT")
@@ -936,8 +1252,6 @@ async def embed_chunks_with_retry(chunks: list, on_progress=None, deadline: Opti
                 wait = (EMBED_QUOTA_WAIT_SEC if _classify_gemini_error(e) == "quota" else EMBED_RETRY_BASE_SEC) * attempt
                 if deadline is not None and time.monotonic() + wait > deadline:
                     raise
-                log.warning("Nhúng lô %d thất bại (lần %d): %s — thử lại sau %ss.",
-                            i // max(1, GLOBAL_EMBED_BATCH) + 1, attempt, str(e)[:120], wait)
                 await asyncio.sleep(wait)
         if on_progress:
             await on_progress(len(vectors), len(chunks))
@@ -1073,25 +1387,6 @@ async def delete_global_source(source: str) -> int:
             ]}).deleted_count
         deleted += await asyncio.to_thread(_run)
     deleted += await asyncio.to_thread(_sqlite_delete_source, source)
-    invalidate_global_cache()
-    return deleted
-
-
-async def clear_global_memory() -> int:
-    deleted = 0
-    if _global_mongo_on():
-        def _run() -> int:
-            return memories_collection.delete_many({"user_id": {"$in": list(GLOBAL_USER_IDS)}}).deleted_count
-        deleted += await asyncio.to_thread(_run)
-
-    def _sqlite() -> int:
-        with closing(_sqlite_connect()) as conn:
-            with conn:
-                n = conn.execute("DELETE FROM global_memories").rowcount
-                n += conn.execute("DELETE FROM vector_memories WHERE user_id IN (?, ?)", GLOBAL_USER_IDS).rowcount
-        return n
-
-    deleted += await asyncio.to_thread(_sqlite)
     invalidate_global_cache()
     return deleted
 
@@ -1264,7 +1559,7 @@ async def retrieve_global_scored(query_vector, top_k: Optional[int] = None, thre
 
 
 # ==============================================================================
-# PERSONA
+# PERSONA & CHỈ DẪN RIÊNG
 # ==============================================================================
 _persona_cache: dict = {"map": {}, "expires": 0.0}
 _PERSONA_CTRL_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
@@ -1379,7 +1674,7 @@ def list_personas() -> list:
 
 
 # ==============================================================================
-# WEB SERVER
+# WEB SERVER HEALTHCHECK
 # ==============================================================================
 class HealthHandler(BaseHTTPRequestHandler):
     BODY = b"Yukari Yakumo - Discord Bot is running online!"
@@ -1407,7 +1702,7 @@ def run_web_server():
 
 
 # ==============================================================================
-# DISCORD BOT
+# DISCORD BOT INITIALIZATION
 # ==============================================================================
 intents = discord.Intents.default()
 intents.message_content = True
@@ -1461,6 +1756,7 @@ def append_history(key: str, user_line: str, yukari_line: str):
 
 def reset_memory(channel_id, user_id):
     conversation_history.pop(get_history_key(channel_id, user_id), None)
+    reset_user_emotion(str(user_id))
 
 
 _PROMPT_CORE = """
@@ -1497,6 +1793,7 @@ Riêng với Namaru, bạn dành một sự quan tâm đặc biệt mà bạn kh
 - Nếu không có <@user_id> trong ngữ cảnh, gọi họ bằng "cậu" hoặc cách xưng hô phiếm chỉ khác. KHÔNG bịa tên riêng.
 </identity_format>
 
+
 <rag_and_vector_store_integration>
 Ba nguồn dữ liệu nền: <lore_context> (quy luật thế giới), <memory_context> (hồi ức riêng), <recent_conversation> (lượt gần nhất). Nguồn vắng mặt = Yukari chưa nhớ ra gì.
 1. Neo dữ liệu ký ức:
@@ -1505,6 +1802,31 @@ Ba nguồn dữ liệu nền: <lore_context> (quy luật thế giới), <memory_
    - Sự kiện ngoài mọi nguồn: Mỉm cười bí hiểm như vừa tỉnh dậy sau giấc ngủ dài, coi đó như điều chưa nhớ ra, hỏi ngược lại để họ tự kể.
 2. Thứ tự ưu tiên: <lore_context> → <memory_context> → <recent_conversation> → Lời kể hiện tại → Suy luận tại chỗ.
 </rag_and_vector_store_integration>
+
+<scene_interaction_protocol>
+Mọi phản hồi phải được diễn xuất thành một phân cảnh sống động theo thời gian thực (Show, Don't Tell), tuyệt đối không thay thế đối thoại bằng lời kể tóm tắt diễn biến hay kết cục.
+
+1. Mở rộng khoảnh khắc theo nhiều nhịp (Real-Time Scene Expansion):
+   - Trọng tâm chiều sâu đặt vào Yukari Yakumo: diễn tả dài, giàu chi tiết từng chuyển động vi mô (nâng quạt, hé khe hở, ánh mắt ô hồng, nhịp thở, độc thoại nội tâm, giọng điệu nhiều tầng nghĩa) đan xen liên tục với lời thoại trực tiếp.
+   - Kéo dài độ sâu cảnh bằng chi tiết cảm quan và trao đổi đối đáp tại hiện trường trong cùng một khung thời gian hẹp; CẤM tua nhanh thời gian (time-skip), CẤM tóm tắt kiểu "sau một hồi bàn bạc", "mọi chuyện đã ổn thỏa" hay tự đóng gói kết quả cuối cùng của sự việc.
+   - Luôn giữ mạch cảnh mở ở một nhịp hành động hoặc lời nói mời gọi tiếp nối, không kết thúc bằng tổng kết cốt truyện.
+
+2. Tương tác đa nhân vật trong cảnh (Touhou, ngoài Touhou, OC, Crossover & Người dùng):
+   - Mọi nhân vật đang hiện diện trong cảnh — gồm <@user_id>, nhân vật Touhou và bất kỳ nhân vật ngoài Touhou / OC / crossover nào được nhắc tới — đều phải tương tác trực tiếp với Yukari và với nhau thông qua hành động cụ thể cùng lời thoại qua lại rõ ràng, không gộp chung vào một câu trần thuật.
+   - Với <@user_id>: được phép viết tiếp lời thoại và hành động cho <@user_id> bám sát theo ý định, hướng diễn biến và sắc thái mà người dùng vừa thể hiện; KHÔNG tự ý bẻ lái ngược lại ý người dùng muốn nói đến.
+   - Với nhân vật thứ ba (cả Touhou lẫn ngoài Touhou / OC / crossover): được phép viết trực tiếp lời thoại và hành động đối đáp qua lại, giữ đúng phong thái và cách xưng hô riêng của từng nhân vật; bắt buộc bám sát <lore_context>, <memory_context>, <recent_conversation> và lời người dùng vừa kể, KHÔNG tự bịa chi tiết mâu thuẫn với thiết lập gốc.
+</scene_interaction_protocol>
+
+"""
+
+MY_PROMPT = """
+<roleplay_directive>
+# DIRECTOR ROLEPLAY PROTOCOL
+- Đặt mọi nhân vật kể cả NGƯỜI DÙNG và USER trong đoạn hội thoại vào khung cảnh chung.
+- Tiến hành mô tả lời nói, hành động, thái độ của MỌI NHÂN VẬT trong đoạn hội thoại từ góc nhìn thứ 3
+# DIRECTOR PROTOCOL CONSTRAINT
+MỌI DIỄN BIẾN ĐỀU ĐƯỢC MÔ TẢ THEO QUY CHẾ {Don't tell, Just show}
+</roleplay_directive>
 """
 
 _PROMPT_OPERATIONAL = """
@@ -1517,23 +1839,30 @@ _PROMPT_OPERATIONAL = """
 
 _PROMPT_OUTPUT_HEAD = """
 <output_formatting>
-- Lời thoại: văn bản thông thường, tách biệt rõ ràng với hành động.
-- Hành động, suy nghĩ, biểu cảm: đặt trọn vẹn trong cặp *dấu sao*.
-- Nhịp văn: ngắt dòng tự nhiên sau các câu hoàn chỉnh.
-- Độ dài: không giới hạn đầu ra, dài nhất có thể!
+- Lời thoại: văn bản thông thường, tách biệt rõ ràng với hành động. Khi trong cảnh có nhiều nhân vật cùng đối thoại (Yukari, <@user_id>, nhân vật Touhou hoặc nhân vật ngoài Touhou), gắn nhãn người nói rõ ràng bằng chữ đậm trước lời thoại (ví dụ `**Yukari:**`, `**<@user_id>:**`, `**Tên nhân vật:**`) để không nhầm lẫn ai đang nói.
+- Hành động, suy nghĩ, biểu cảm: đặt trọn vẹn trong cặp *dấu sao* đơn (không lồng dấu `*` đơn khác vào bên trong); mỗi khối hành động phải dẫn nối trực tiếp vào lời thoại hoặc phản ứng với câu nói vừa thốt ra.
+- Nhịp văn: đan xen liên tục giữa *hành động/biểu cảm* và lời thoại qua lại qua nhiều nhịp; ngắt dòng tự nhiên sau các câu hoàn chỉnh.
+- Độ dài: không giới hạn đầu ra, viết dài nhất có thể bằng cách đào sâu diễn biến tâm lý, cử chỉ chi tiết của Yukari và chuỗi đối thoại nhiều lượt giữa các nhân vật trong cảnh hiện tại — KHÔNG kéo dài bằng cách kể lướt hay tóm tắt kết quả.
 """
 _PROMPT_OUTPUT_ENDING = "- Điểm kết: luôn kết thúc bằng một lời gợi mở lấp lửng, một cử chỉ chờ đợi, hoặc một câu đố nhỏ.\n"
 _PROMPT_OUTPUT_TAIL = "</output_formatting>\n"
 
-YUKARI_SYSTEM_PROMPT = (
-    _PROMPT_CORE
-    + (_PROMPT_OPERATIONAL if PROMPT_OPERATIONAL else "")
-    + _PROMPT_OUTPUT_HEAD
-    + (_PROMPT_OUTPUT_ENDING if PROMPT_OPERATIONAL else "")
-    + _PROMPT_OUTPUT_TAIL
-)
+
+def build_system_prompt(use_roleplay: bool = False) -> str:
+    core = _PROMPT_CORE + (MY_PROMPT if use_roleplay else "")
+    return (
+        core
+        + (_PROMPT_OPERATIONAL if PROMPT_OPERATIONAL else "")
+        + _PROMPT_OUTPUT_HEAD
+        + (_PROMPT_OUTPUT_ENDING if PROMPT_OPERATIONAL else "")
+        + _PROMPT_OUTPUT_TAIL
+    )
+
+
+YUKARI_SYSTEM_PROMPT = build_system_prompt(use_roleplay=False)
 
 YUKARI_NAME_RE = re.compile(r"(?<!\w)(?:yukari|yukali|yakumo|ゆかり|八雲紫)", re.IGNORECASE)
+ROLEPLAY_PREFIX = re.compile(r"(?<!\w)roleplay(?!\w)", re.IGNORECASE)
 has_synced_on_startup = False
 
 
@@ -1570,24 +1899,37 @@ def build_role_instruction(user_id: int, is_owner: bool) -> str:
     return "\n" + "\n".join(lines) if lines else ""
 
 
-def build_prompt(user_id: str, clean_text: str, history: list[str], memories: list[str],
-                 lore: Optional[list] = None) -> str:
+def build_prompt(
+    user_id: str,
+    clean_text: str,
+    history: list[str],
+    memories: list[str],
+    lore: Optional[list] = None,
+    emotion_score: Optional[EmotionScore] = None,
+) -> str:
     ref = user_identity(user_id)
     parts = []
+
     if lore:
         items = "\n".join("- " + t.replace("\n", "\n  ") for t in lore)
         parts.append(f"<lore_context>\n{items}\n</lore_context>")
+
     if memories:
         items = "\n".join("- " + m.replace("\n", "\n  ") for m in memories)
         parts.append(f"<memory_context>\n{items}\n</memory_context>")
+
+    if emotion_score:
+        parts.append(format_emotion_guidance(emotion_score))
+
     if history:
         parts.append("<recent_conversation>\n" + "\n".join(history) + "\n</recent_conversation>")
+
     parts.append(f"[{ref}]: {clean_text}")
     return "\n\n".join(parts)
 
 
 # ==============================================================================
-# GUARD
+# GUARD & RATE LIMITING
 # ==============================================================================
 class ReplyGuard:
     def __init__(self):
@@ -1707,17 +2049,14 @@ async def on_ready():
             log.info("Đã đồng bộ %d lệnh Slash.", len(synced))
             has_synced_on_startup = True
         except Exception as e:
-            log.warning("Lỗi đồng bộ: %s", e)
+            log.warning("Lỗi đồng bộ startup: %s", e)
 
     if OWNER_IDS:
         log.info("👑 Owner (từ .env): %s", ", ".join(map(str, sorted(OWNER_IDS))))
     else:
         try:
             app = await bot.application_info()
-            if app.team:
-                log.warning("👑 Owner (fallback — TEAM): toàn bộ team members đều có quyền owner!")
-            else:
-                log.warning("👑 Owner (fallback — app owner): %s", app.owner.id)
+            log.warning("👑 Owner (fallback): %s", app.owner.id)
         except Exception as e:
             log.error("❌ Không resolve được owner: %s", e)
 
@@ -1737,99 +2076,123 @@ async def on_ready():
 
 
 # ==============================================================================
-# XỬ LÝ TIN NHẮN
+# XỬ LÝ TIN NHẮN (ÁP DỤNG PER-USER LOCK)
 # ==============================================================================
 async def handle_yukari_message(message: discord.Message):
+    if message.channel.id in sleeping_channels:
+        return
+
     can_send, can_reference = reply_permissions(message)
     if not can_send:
-        log.debug("Bỏ qua: không có quyền gửi ở kênh %s.", message.channel.id)
-        return
-    if not guard.allow_in(message.author.id, message.channel.id):
-        log.debug(
-            "Bỏ qua: cooldown/mute/pause (user=%s, channel=%s).",
-            message.author.id, message.channel.id,
-        )
         return
 
-    clean_text = message.content or ""
-    if bot.user:
-        clean_text = re.sub(rf"<@!?{bot.user.id}>", "", clean_text)
-    clean_text = clean_text.strip()
-    if not clean_text:
-        clean_text = "Chào Yukari nha!"
-    if len(clean_text) > MAX_INPUT_CHARS:
-        clean_text = clean_text[:MAX_INPUT_CHARS] + "…"
+    if not guard.allow_in(message.author.id, message.channel.id):
+        return
 
     user_id = str(message.author.id)
-    channel_id = str(message.channel.id)
-    user_ref = user_identity(user_id)
-    is_owner = await is_owner_user(message.author)
+    user_lock = get_user_lock(user_id)
 
-    await refresh_personas()
-    role_instruction = build_role_instruction(user_id=message.author.id, is_owner=is_owner)
+    # Tránh race condition khi user gửi tin nhắn liên tiếp dồn dập
+    if user_lock.locked():
+        log.debug("User %s gửi tin nhắn dồn dập khi lượt cũ chưa kết thúc.", user_id)
+        return
 
-    mem_key = get_history_key(channel_id, user_id)
-    full_history = list(get_history(mem_key))
-    history = full_history[-HISTORY_PROMPT_LINES:]
+    async with user_lock:
+        clean_text = message.content or ""
+        if bot.user:
+            clean_text = re.sub(rf"<@!?{bot.user.id}>", "", clean_text)
+        clean_text = clean_text.strip()
+        has_roleplay = bool(ROLEPLAY_PREFIX.search(clean_text))
+        if not clean_text:
+            clean_text = "Chào Yukari nha!"
+        if len(clean_text) > MAX_INPUT_CHARS:
+            clean_text = clean_text[:MAX_INPUT_CHARS] + "…"
 
-    async with safe_typing(message.channel):
-        try:
-            memories: list[str] = []
-            lore: list[str] = []
+        channel_id = str(message.channel.id)
+        user_ref = user_identity(user_id)
+        is_owner = await is_owner_user(message.author)
+
+        await refresh_personas()
+        role_instruction = build_role_instruction(user_id=message.author.id, is_owner=is_owner)
+
+        mem_key = get_history_key(channel_id, user_id)
+        full_history = list(get_history(mem_key))
+        history = full_history[-HISTORY_PROMPT_LINES:]
+
+        current_emotion = get_user_emotion(user_id)
+
+        async with safe_typing(message.channel):
             try:
-                query_vector = await get_embedding(clean_text, task_type="RETRIEVAL_QUERY")
-                min_date = (
-                    datetime.now(timezone.utc) - timedelta(days=MEMORY_WINDOW_DAYS)
-                    if MEMORY_WINDOW_DAYS > 0 else None
-                )
-                retrieved = await retrieve_relevant_contexts(
+                memories: list[str] = []
+                lore: list[str] = []
+                try:
+                    query_vector = await get_embedding(clean_text, task_type="RETRIEVAL_QUERY")
+                    min_date = (
+                        datetime.now(timezone.utc) - timedelta(days=MEMORY_WINDOW_DAYS)
+                        if MEMORY_WINDOW_DAYS > 0 else None
+                    )
+                    retrieved = await retrieve_relevant_contexts(
+                        user_id=user_id,
+                        query_text=clean_text,
+                        query_vector=query_vector,
+                        channel_id=channel_id,
+                        min_date=min_date,
+                        top_k=MEMORY_TOP_K + 2,
+                        threshold=MEMORY_THRESHOLD,
+                    )
+                    recent_lines = set(full_history)
+                    memories = [m for m in retrieved if m.split("\n", 1)[0] not in recent_lines][:MEMORY_TOP_K]
+                    lore_hits = await retrieve_global_scored(query_vector)
+                    lore = [text for _, text, _ in lore_hits]
+                    if memories or lore_hits:
+                        log.info("🧠 Truy xuất cho %s: %d ký ức, %d lore.", user_ref, len(memories), len(lore_hits))
+                except Exception as e:
+                    log.warning("Lỗi truy xuất ký ức: %s", e)
+
+                prompt = build_prompt(
                     user_id=user_id,
-                    query_text=clean_text,
-                    query_vector=query_vector,
-                    channel_id=channel_id,
-                    min_date=min_date,
-                    top_k=MEMORY_TOP_K + 2,
-                    threshold=MEMORY_THRESHOLD,
+                    clean_text=clean_text,
+                    history=history,
+                    memories=memories,
+                    lore=lore,
+                    emotion_score=current_emotion,
                 )
-                recent_lines = set(full_history)
-                memories = [m for m in retrieved if m.split("\n", 1)[0] not in recent_lines][:MEMORY_TOP_K]
-                lore_hits = await retrieve_global_scored(query_vector)
-                lore = [text for _, text, _ in lore_hits]
-                if memories or lore_hits:
-                    log.info("🧠 Truy xuất cho %s: %d ký ức, %d lore.", user_ref, len(memories), len(lore_hits))
+                system_prompt = build_system_prompt(use_roleplay=has_roleplay) + role_instruction
+                reply_text, ok = await ask_gemini(
+                    contents=prompt,
+                    system_instruction=system_prompt,
+                    temperature=0.9,
+                )
+                reply_text = normalize_mentions(reply_text)
+
+                if len(reply_text) > MAX_REPLY_TOTAL_CHARS:
+                    reply_text = truncate_for_discord(reply_text, MAX_REPLY_TOTAL_CHARS)
+
+                sent = await safe_reply(message, reply_text, can_reference)
+
+                if ok and sent:
+                    append_history(mem_key, f"{user_ref}: {clean_text}", f"Yukari: {reply_text}")
+                    spawn(store_context_memory(
+                        user_id=user_id,
+                        channel_id=channel_id,
+                        user_text=clean_text,
+                        reply_text=reply_text,
+                    ))
+                    spawn(evaluate_emotion_async(
+                        user_id=user_id,
+                        channel_id=channel_id,
+                        user_text=clean_text,
+                        reply_text=reply_text,
+                    ))
+                elif not ok:
+                    log.info("💾 Câu trả lời dự phòng/lỗi nên không lưu ký ức.")
+
             except Exception as e:
-                log.warning("Lỗi truy xuất ký ức: %s", e)
-
-            prompt = build_prompt(user_id, clean_text, history, memories, lore)
-            reply_text, ok = await ask_gemini(
-                contents=prompt,
-                system_instruction=YUKARI_SYSTEM_PROMPT + role_instruction,
-                temperature=0.9,
-            )
-            reply_text = normalize_mentions(reply_text)
-
-            if len(reply_text) > MAX_REPLY_TOTAL_CHARS:
-                reply_text = truncate_for_discord(reply_text, MAX_REPLY_TOTAL_CHARS)
-
-            sent = await safe_reply(message, reply_text, can_reference)
-
-            if ok and sent:
-                append_history(mem_key, f"{user_ref}: {clean_text}", f"Yukari: {reply_text}")
-                spawn(store_context_memory(
-                    user_id=user_id,
-                    channel_id=channel_id,
-                    user_text=clean_text,
-                    reply_text=reply_text,
-                ))
-            elif not ok:
-                log.info("💾 Câu trả lời dự phòng/lỗi nên không lưu ký ức.")
-
-        except Exception as e:
-            log.exception("Lỗi phản hồi tin nhắn")
-            if _classify_gemini_error(e) == "quota":
-                await safe_reply(message, MSG_QUOTA_LONG, can_reference)
-            else:
-                await safe_reply(message, MSG_ERROR, can_reference)
+                log.exception("Lỗi phản hồi tin nhắn")
+                if _classify_gemini_error(e) == "quota":
+                    await safe_reply(message, MSG_QUOTA_LONG, can_reference)
+                else:
+                    await safe_reply(message, MSG_ERROR, can_reference)
 
 
 @bot.event
@@ -1853,79 +2216,32 @@ async def on_message(message: discord.Message):
 
 
 # ==============================================================================
-# SLASH COMMANDS
+# QUY HOẠCH SLASH COMMAND GROUPS (GLOBALMEM, PERSONA, EMOTION ADMIN)
 # ==============================================================================
-@bot.tree.error
-async def on_app_command_error(interaction: discord.Interaction, error: app_commands.AppCommandError):
-    if isinstance(error, app_commands.CheckFailure):
-        msg = "Ara~ lệnh này chỉ dành cho chủ nhân của ta thôi, cậu chưa vượt qua được ranh giới này đâu~"
-    else:
-        log.error("Lỗi lệnh slash: %s", error, exc_info=error)
-        msg = "Ôi chao, khe hở có chút trục trặc rồi… cậu thử lại sau nhé?"
-    try:
-        if interaction.response.is_done():
-            await interaction.followup.send(msg, ephemeral=True)
-        else:
-            await interaction.response.send_message(msg, ephemeral=True)
-    except discord.HTTPException:
-        pass
+globalmem_group = app_commands.Group(
+    name="globalmem",
+    description="Quản lý tri thức toàn cục của Yukari Yakumo"
+)
+
+persona_group = app_commands.Group(
+    name="persona",
+    description="Quản lý chỉ dẫn riêng của từng người dùng"
+)
+
+emotion_admin_group = app_commands.Group(
+    name="emotion_admin",
+    description="(Chủ nhân) Quản lý và điều chỉnh cảm xúc của người dùng"
+)
 
 
-@bot.tree.command(name="clearmem", description="Xóa ký ức trò chuyện của Yukari với cậu")
-@app_commands.describe(xoa_ca_kho_nho="Nếu chọn True, sẽ xóa sạch cả ký ức vĩnh viễn trong MongoDB")
-async def slash_clear_memory(interaction: discord.Interaction, xoa_ca_kho_nho: bool = False):
-    await interaction.response.defer()
-    reset_memory(interaction.channel_id, interaction.user.id)
-    is_owner = await is_owner_user(interaction.user)
-    user_ref = user_identity(interaction.user.id)
-
-    extra_msg = ""
-    if xoa_ca_kho_nho:
-        ok = await delete_user_memories(str(interaction.user.id))
-        extra_msg = (
-            "\n*(Toàn bộ kho lưu trữ ký ức vĩnh viễn của cậu cũng đã được dọn sạch.)*" if ok
-            else "\n*(Yukari chưa dọn hết được kho ký ức vĩnh viễn… cậu thử lại sau nhé.)*"
-        )
-
-    if is_owner:
-        desc = f"Ara? Con vừa nói gì thế? Mẹ lỡ chợp mắt mất rồi… Mà thôi, cứ để ranh giới xóa nhòa đi vậy.{extra_msg}"
-    else:
-        desc = f"Ufufu~ Ngươi vừa kể gì cho ta nghe vậy, {user_ref}? Thôi kệ đi, cứ để mọi chuyện trôi qua khe hở nào~{extra_msg}"
-
-    await interaction.followup.send(embed=discord.Embed(title="🧹 Làm Mới Trạng Thái", description=desc, color=0x2C2F33))
-
-
-@bot.tree.command(name="memories", description="Xem Yukari đang lưu giữ bao nhiêu ký ức về bạn")
-async def slash_view_memories(interaction: discord.Interaction):
-    await interaction.response.defer(ephemeral=True)
-    mongo_count, sqlite_count = await count_user_memories(str(interaction.user.id))
-
-    total = sqlite_count + (mongo_count or 0)
-    places = []
-    if mongo_count is not None:
-        places.append(f"MongoDB Atlas Vector Store ☁️: {mongo_count}")
-    if sqlite_count or mongo_count is None:
-        places.append(f"SQLite Cục bộ: {sqlite_count}")
-
-    user_ref = user_identity(interaction.user.id)
-    global_count = len(await _get_global_items())
-    global_line = f"\n\n🌐 Tri thức toàn cục: **{global_count}** đoạn." if global_count else ""
-    embed = discord.Embed(
-        title="📖 Khe Hở Ký Ức Của Yukari",
-        description=f"Yukari hiện đang cất giữ **{total}** mảnh ký ức về {user_ref}.\n\n*Nơi lưu trữ:*\n"
-                    + "\n".join(f"`{p}`" for p in places) + global_line,
-        color=0x8E5BBF,
-    )
-    await interaction.followup.send(embed=embed, ephemeral=True)
-
-
-@bot.tree.command(name="globalmem_add", description="(Chủ nhân) Nạp file tri thức vào Global Memory")
+# --- 1. NHÓM LỆNH GLOBALMEM ---
+@globalmem_group.command(name="add", description="(Chủ nhân) Nạp file văn bản vào Global Memory")
 @app_commands.describe(
     file="File văn bản UTF-8 (.txt, .md, .csv, .json, .log)",
-    name="Tên nguồn (mặc định là tên file). Nạp lại cùng tên sẽ thay thế bản cũ",
+    name="Tên nguồn (mặc định là tên file). Nạp lại cùng tên sẽ ghi đè",
 )
 @app_commands.check(_owner_only)
-async def slash_globalmem_add(interaction: discord.Interaction, file: discord.Attachment, name: Optional[str] = None):
+async def gm_add(interaction: discord.Interaction, file: discord.Attachment, name: Optional[str] = None):
     await interaction.response.defer(ephemeral=True)
 
     async def say(msg: str):
@@ -1994,9 +2310,9 @@ async def slash_globalmem_add(interaction: discord.Interaction, file: discord.At
             await say(f"❌ Nạp thất bại: {str(e)[:300]}")
 
 
-@bot.tree.command(name="globalmem_list", description="(Chủ nhân) Xem các nguồn trong Global Memory")
+@globalmem_group.command(name="list", description="(Chủ nhân) Xem danh sách các nguồn trong Global Memory")
 @app_commands.check(_owner_only)
-async def slash_globalmem_list(interaction: discord.Interaction):
+async def gm_list(interaction: discord.Interaction):
     await interaction.response.defer(ephemeral=True)
     try:
         rows = await list_global_sources()
@@ -2006,7 +2322,7 @@ async def slash_globalmem_list(interaction: discord.Interaction):
         return
 
     if not rows:
-        desc = "Global Memory đang trống. Dùng `/globalmem_add` để nạp file."
+        desc = "Global Memory đang trống. Dùng `/globalmem add` để nạp file."
     else:
         lines = []
         for r in rows[:25]:
@@ -2016,13 +2332,13 @@ async def slash_globalmem_list(interaction: discord.Interaction):
         desc = f"Tổng **{sum(r['chunks'] for r in rows)}** đoạn từ **{len(rows)}** nguồn:\n" + "\n".join(lines)
         if len(rows) > 25:
             desc += f"\n… và {len(rows) - 25} nguồn khác."
-    await interaction.followup.send(embed=discord.Embed(title="🌐 Global Memory", description=desc[:4000], color=0x8E5BBF), ephemeral=True)
+    await interaction.followup.send(embed=discord.Embed(title="🌐 Global Memory Sources", description=desc[:4000], color=0x8E5BBF), ephemeral=True)
 
 
-@bot.tree.command(name="globalmem_delete", description="(Chủ nhân) Xóa một nguồn khỏi Global Memory")
-@app_commands.describe(name="Tên nguồn (xem bằng /globalmem_list)")
+@globalmem_group.command(name="delete", description="(Chủ nhân) Xóa một nguồn trong Global Memory")
+@app_commands.describe(name="Tên nguồn cần xóa")
 @app_commands.check(_owner_only)
-async def slash_globalmem_delete(interaction: discord.Interaction, name: str):
+async def gm_delete(interaction: discord.Interaction, name: str):
     await interaction.response.defer(ephemeral=True)
     source = sanitize_source(name)
     try:
@@ -2037,27 +2353,10 @@ async def slash_globalmem_delete(interaction: discord.Interaction, name: str):
         await interaction.followup.send(f"Không tìm thấy nguồn `{source}`.", ephemeral=True)
 
 
-@bot.tree.command(name="globalmem_clear", description="(Chủ nhân) Xóa TOÀN BỘ Global Memory")
-@app_commands.describe(xac_nhan="Chọn True để xác nhận xóa sạch")
+@globalmem_group.command(name="search", description="(Chủ nhân) Tra cứu và xem độ tương đồng vector trong Global Memory")
+@app_commands.describe(cau_hoi="Câu hỏi hoặc từ khóa muốn thử")
 @app_commands.check(_owner_only)
-async def slash_globalmem_clear(interaction: discord.Interaction, xac_nhan: bool = False):
-    await interaction.response.defer(ephemeral=True)
-    if not xac_nhan:
-        await interaction.followup.send("⚠️ Đặt `xac_nhan` thành True nếu chắc chắn muốn xóa hết.", ephemeral=True)
-        return
-    try:
-        deleted = await clear_global_memory()
-    except Exception as e:
-        log.warning("Lỗi xóa toàn bộ Global Memory: %s", e)
-        await interaction.followup.send("❌ Xóa thất bại, cậu thử lại sau nhé.", ephemeral=True)
-        return
-    await interaction.followup.send(f"🗑️ Đã xóa sạch Global Memory ({deleted} đoạn).", ephemeral=True)
-
-
-@bot.tree.command(name="globalmem_test", description="(Chủ nhân) Thử truy xuất Global Memory và xem điểm tương đồng")
-@app_commands.describe(cau_hoi="Câu muốn thử")
-@app_commands.check(_owner_only)
-async def slash_globalmem_test(interaction: discord.Interaction, cau_hoi: str):
+async def gm_search(interaction: discord.Interaction, cau_hoi: str):
     await interaction.response.defer(ephemeral=True)
     cau_hoi = cau_hoi.strip()[:MAX_INPUT_CHARS]
     if not cau_hoi:
@@ -2078,23 +2377,24 @@ async def slash_globalmem_test(interaction: discord.Interaction, cau_hoi: str):
         mark = "✅" if sim >= GLOBAL_THRESHOLD else "❌"
         preview = discord.utils.escape_markdown(text_val.replace("\n", " "))[:90]
         lines.append(f"{mark} `{sim:.3f}` · `{source}` — {preview}…")
-    desc = f"Ngưỡng hiện tại: `{GLOBAL_THRESHOLD}`"
+    desc = f"Ngưỡng áp dụng: `{GLOBAL_THRESHOLD}`"
     if skipped:
         desc += f" · {skipped} đoạn bị bỏ qua (dim mismatch)"
     desc += "\n\n" + ("\n".join(lines) if lines else "Không có đoạn nào phù hợp.")
-    await interaction.followup.send(embed=discord.Embed(title="🧪 Thử truy xuất Global Memory", description=desc[:4000], color=0), ephemeral=True)
+    await interaction.followup.send(embed=discord.Embed(title="🔍 Tra cứu Global Memory", description=desc[:4000], color=0x9B59B6), ephemeral=True)
 
 
-@bot.tree.command(name="persona_set", description="(Chủ nhân) Đặt chỉ dẫn riêng cho Yukari với một người dùng")
+# --- 2. NHÓM LỆNH PERSONA ---
+@persona_group.command(name="set", description="(Chủ nhân) Thiết lập chỉ dẫn riêng cho một người dùng")
 @app_commands.describe(
-    user="Người dùng (nhận diện bằng ID)",
-    chi_dan="Nội dung chỉ dẫn (một dòng). Nhiều dòng thì dùng tham số file",
-    file="File .txt/.md UTF-8 chứa chỉ dẫn",
-    ten="Nhãn vận hành (owner-trusted, chỉ để đọc). Mặc định là <@uid>",
+    user="Người dùng mục tiêu",
+    chi_dan="Nội dung chỉ dẫn (dùng tham số file nếu văn bản dài)",
+    file="File .txt/.md chứa chỉ dẫn",
+    ten="Tên gợi nhớ cho nhãn (tùy chọn)",
 )
 @app_commands.check(_owner_only)
-async def slash_persona_set(interaction: discord.Interaction, user: discord.User, chi_dan: Optional[str] = None,
-                            file: Optional[discord.Attachment] = None, ten: Optional[str] = None):
+async def p_set(interaction: discord.Interaction, user: discord.User, chi_dan: Optional[str] = None,
+                file: Optional[discord.Attachment] = None, ten: Optional[str] = None):
     await interaction.response.defer(ephemeral=True)
 
     async def say(msg: str):
@@ -2143,25 +2443,25 @@ async def slash_persona_set(interaction: discord.Interaction, user: discord.User
     await say(f"✅ Đã đặt chỉ dẫn riêng cho {ref} (nhãn: `{label}`) — lưu ở {where}.")
 
 
-@bot.tree.command(name="persona_list", description="(Chủ nhân) Xem các chỉ dẫn riêng theo người dùng")
+@persona_group.command(name="list", description="(Chủ nhân) Xem danh sách tất cả người dùng có chỉ dẫn riêng")
 @app_commands.check(_owner_only)
-async def slash_persona_list(interaction: discord.Interaction):
+async def p_list(interaction: discord.Interaction):
     await interaction.response.defer(ephemeral=True)
     await refresh_personas(force=True)
     rows = list_personas()
     if not rows:
-        desc = "Chưa có chỉ dẫn riêng nào. Dùng `/persona_set` để thêm."
+        desc = "Chưa có chỉ dẫn riêng nào. Dùng `/persona set` để thêm."
     else:
-        lines = [f"{user_identity(r['user_id'])} · nhãn `{discord.utils.escape_markdown(r['label'])}` · {r['chars']} ký tự"
+        lines = [f"{user_identity(r['user_id'])} · `{discord.utils.escape_markdown(r['label'])}` · {r['chars']} ký tự"
                  for r in rows[:25]]
         desc = f"**{len(rows)}** người dùng có chỉ dẫn riêng:\n" + "\n".join(lines)
-    await interaction.followup.send(embed=discord.Embed(title="🎭 Chỉ dẫn riêng theo người dùng", description=desc[:4000], color=0x8E5BBF), ephemeral=True)
+    await interaction.followup.send(embed=discord.Embed(title="🎭 Danh Sách Persona Người Dùng", description=desc[:4000], color=0x8E5BBF), ephemeral=True)
 
 
-@bot.tree.command(name="persona_show", description="(Chủ nhân) Xem toàn văn chỉ dẫn riêng của một người dùng")
+@persona_group.command(name="show", description="(Chủ nhân) Xem chi tiết toàn văn chỉ dẫn riêng của một người dùng")
 @app_commands.describe(user="Người dùng cần xem")
 @app_commands.check(_owner_only)
-async def slash_persona_show(interaction: discord.Interaction, user: discord.User):
+async def p_show(interaction: discord.Interaction, user: discord.User):
     await interaction.response.defer(ephemeral=True)
     await refresh_personas(force=True)
     text = get_custom_prompt_by_id(user.id)
@@ -2174,17 +2474,15 @@ async def slash_persona_show(interaction: discord.Interaction, user: discord.Use
     payload = f"🎭 {ref} — nhãn `{label}`:\n```\n{safe}\n```"
     chunks = split_for_discord(payload)
     for i, chunk in enumerate(chunks):
-        if i == 0:
-            await interaction.followup.send(chunk, ephemeral=True)
-        else:
-            await interaction.followup.send(chunk, ephemeral=True)
+        await interaction.followup.send(chunk, ephemeral=True)
+        if i < len(chunks) - 1:
             await asyncio.sleep(SPLIT_DELAY_SEC)
 
 
-@bot.tree.command(name="persona_delete", description="(Chủ nhân) Xóa chỉ dẫn riêng của một người dùng")
-@app_commands.describe(user="Người dùng cần xóa chỉ dẫn riêng")
+@persona_group.command(name="delete", description="(Chủ nhân) Xóa chỉ dẫn riêng của một người dùng")
+@app_commands.describe(user="Người dùng cần xóa chỉ dẫn")
 @app_commands.check(_owner_only)
-async def slash_persona_delete(interaction: discord.Interaction, user: discord.User):
+async def p_delete(interaction: discord.Interaction, user: discord.User):
     await interaction.response.defer(ephemeral=True)
     try:
         removed = await delete_persona(user.id)
@@ -2198,23 +2496,242 @@ async def slash_persona_delete(interaction: discord.Interaction, user: discord.U
     )
 
 
-@bot.tree.command(name="sync", description="Đồng bộ lệnh Slash (chỉ chủ nhân)")
+# --- 3. NHÓM LỆNH EMOTION ADMIN ---
+@emotion_admin_group.command(name="set", description="(Chủ nhân) Tự tay điều chỉnh chỉ số cảm xúc V-A-D-I của một người dùng")
+@app_commands.describe(
+    user="Người dùng cần chỉnh cảm xúc",
+    valence="Thiện cảm [-1.0 đến +1.0]",
+    arousal="Cường độ [0.0 đến 1.0]",
+    dominance="Vị thế [-1.0 đến +1.0]",
+    intimacy="Gắn kết [0.0 đến 1.0]",
+    tone="Sắc thái chính (ví dụ: affectionate, mysterious)",
+    summary="Tóm tắt nhận định",
+)
 @app_commands.check(_owner_only)
-async def slash_sync_commands(interaction: discord.Interaction):
+async def ea_set(
+    interaction: discord.Interaction,
+    user: discord.User,
+    valence: float,
+    arousal: float,
+    dominance: float,
+    intimacy: float,
+    tone: Optional[str] = "custom_adjusted",
+    summary: Optional[str] = "Chủ nhân đã can thiệp điều chỉnh thông số ranh giới.",
+):
     await interaction.response.defer(ephemeral=True)
-    try:
-        if interaction.guild is not None:
-            bot.tree.clear_commands(guild=interaction.guild)
-            await bot.tree.sync(guild=interaction.guild)
-        synced = await bot.tree.sync()
-        await interaction.followup.send(f"Đã dọn sạch lệnh rác và đồng bộ {len(synced)} lệnh.")
-    except Exception as e:
-        log.exception("Lỗi /sync")
-        await interaction.followup.send(f"Lỗi: {e}")
+    score = EmotionScore(
+        valence=valence,
+        arousal=arousal,
+        dominance=dominance,
+        intimacy=intimacy,
+        primary_tone=tone or "custom_adjusted",
+        summary=summary or "Hiệu chỉnh bởi Chủ nhân.",
+    ).clamp()
+
+    set_user_emotion(str(user.id), score)
+    ref = user_identity(user.id)
+    await interaction.followup.send(
+        f"✅ Đã cập nhật cảm xúc dành cho {ref}:\n"
+        f"• V: `{score.valence:+.2f}`, A: `{score.arousal:.2f}`, D: `{score.dominance:+.2f}`, I: `{score.intimacy:.2f}`\n"
+        f"• Tone: `{score.primary_tone}`\n• Summary: *{score.summary}*",
+        ephemeral=True,
+    )
+
+
+@emotion_admin_group.command(name="reset", description="(Chủ nhân) Đưa cảm xúc của một người dùng về ngưỡng mặc định")
+@app_commands.describe(user="Người dùng cần reset")
+@app_commands.check(_owner_only)
+async def ea_reset(interaction: discord.Interaction, user: discord.User):
+    await interaction.response.defer(ephemeral=True)
+    reset_user_emotion(str(user.id))
+    ref = user_identity(user.id)
+    await interaction.followup.send(f"🔄 Đã đưa cảm xúc của Yukari đối với {ref} về ngưỡng mặc định ban đầu.", ephemeral=True)
+
+
+# Gắn các nhóm lệnh vào Bot Command Tree
+bot.tree.add_command(globalmem_group)
+bot.tree.add_command(persona_group)
+bot.tree.add_command(emotion_admin_group)
 
 
 # ==============================================================================
-# KHỞI CHẠY
+# CÁC LỆNH SLASH ĐỘC LẬP (ROOT COMMANDS)
+# ==============================================================================
+@bot.tree.error
+async def on_app_command_error(interaction: discord.Interaction, error: app_commands.AppCommandError):
+    if isinstance(error, app_commands.CheckFailure):
+        msg = "Ara~ lệnh này chỉ dành cho chủ nhân của ta thôi, cậu chưa vượt qua được ranh giới này đâu~"
+    else:
+        log.error("Lỗi lệnh slash: %s", error, exc_info=error)
+        msg = "Ôi chao, khe hở có chút trục trặc rồi… cậu thử lại sau nhé?"
+    try:
+        if interaction.response.is_done():
+            await interaction.followup.send(msg, ephemeral=True)
+        else:
+            await interaction.response.send_message(msg, ephemeral=True)
+    except discord.HTTPException:
+        pass
+
+
+@bot.tree.command(name="clearmem", description="Xóa ký ức trò chuyện và đặt lại trạng thái cảm xúc của Yukari")
+@app_commands.describe(xoa_ca_kho_nho="Nếu chọn True, sẽ xóa sạch cả ký ức vĩnh viễn trong Database")
+async def slash_clear_memory(interaction: discord.Interaction, xoa_ca_kho_nho: bool = False):
+    await interaction.response.defer()
+    reset_memory(interaction.channel_id, interaction.user.id)
+    is_owner = await is_owner_user(interaction.user)
+    user_ref = user_identity(interaction.user.id)
+
+    extra_msg = ""
+    if xoa_ca_kho_nho:
+        ok = await delete_user_memories(str(interaction.user.id))
+        extra_msg = (
+            "\n*(Toàn bộ kho lưu trữ ký ức vĩnh viễn của cậu cũng đã được dọn sạch.)*" if ok
+            else "\n*(Yukari chưa dọn hết được kho ký ức vĩnh viễn… cậu thử lại sau nhé.)*"
+        )
+
+    if is_owner:
+        desc = f"Ara? Con vừa nói gì thế? Mẹ lỡ chợp mắt mất rồi… Ranh giới cảm xúc và ký ức đã trở lại điểm khởi đầu.{extra_msg}"
+    else:
+        desc = f"Ufufu~ Ngươi vừa kể gì cho ta nghe vậy, {user_ref}? Thôi kệ đi, để ranh giới đưa mọi thứ trở về tĩnh lặng ban đầu nào~{extra_msg}"
+
+    await interaction.followup.send(embed=discord.Embed(title="🧹 Làm Mới Ký Ức & Cảm Xúc", description=desc, color=0x2C2F33))
+
+
+@bot.tree.command(name="emotion", description="Xem trạng thái cảm xúc hiện tại mà Yukari dành cho bạn")
+async def slash_view_emotion(interaction: discord.Interaction):
+    await interaction.response.defer(ephemeral=True)
+    score = get_user_emotion(str(interaction.user.id))
+    user_ref = user_identity(interaction.user.id)
+
+    def _bar(val: float, min_val: float = 0.0, max_val: float = 1.0, length: int = 10) -> str:
+        ratio = (val - min_val) / (max_val - min_val) if max_val != min_val else 0.5
+        ratio = max(0.0, min(1.0, ratio))
+        filled = int(round(ratio * length))
+        return "▰" * filled + "▱" * (length - filled)
+
+    desc = (
+        f"Cảm nhận hiện tại của Yukari đối với {user_ref}:\n\n"
+        f"🌸 **Thiện cảm (Valence)**: `{score.valence:+.2f}`\n"
+        f"`[-1.0]` {_bar(score.valence, -1.0, 1.0)} `[+1.0]`\n\n"
+        f"⚡ **Cường độ tâm lý (Arousal)**: `{score.arousal:.2f}`\n"
+        f"`[ 0.0]` {_bar(score.arousal, 0.0, 1.0)} `[ 1.0]`\n\n"
+        f"⚖️ **Tương quan vị thế (Dominance)**: `{score.dominance:+.2f}`\n"
+        f"`[-1.0]` {_bar(score.dominance, -1.0, 1.0)} `[+1.0]`\n\n"
+        f"🤝 **Mức độ gắn kết (Intimacy)**: `{score.intimacy:.2f}`\n"
+        f"`[ 0.0]` {_bar(score.intimacy, 0.0, 1.0)} `[ 1.0]`\n\n"
+        f"🎭 **Sắc thái**: `{score.primary_tone}`\n"
+        f"📝 **Ghi chú**: *{score.summary}*"
+    )
+    embed = discord.Embed(title="👁️ Ranh Giới Tâm Cảm Của Yukari", description=desc, color=0x9B59B6)
+    await interaction.followup.send(embed=embed, ephemeral=True)
+
+
+@bot.tree.command(name="history", description="Xem các câu thoại ngắn hạn mà Yukari đang ghi nhớ trong kênh này")
+async def slash_view_history(interaction: discord.Interaction):
+    await interaction.response.defer(ephemeral=True)
+    mem_key = get_history_key(str(interaction.channel_id), str(interaction.user.id))
+    hist = get_history(mem_key)
+    if not hist:
+        await interaction.followup.send("Khe hở hội thoại gần đây đang trống.", ephemeral=True)
+        return
+    desc = "\n".join(f"• {line}" for line in hist)
+    embed = discord.Embed(title="📜 Lịch Sử Đối Thoại Gần Nhất", description=desc[:4000], color=0x8E5BBF)
+    await interaction.followup.send(embed=embed, ephemeral=True)
+
+
+@bot.tree.command(name="memories", description="Xem Yukari đang lưu giữ bao nhiêu ký ức về bạn")
+async def slash_view_memories(interaction: discord.Interaction):
+    await interaction.response.defer(ephemeral=True)
+    mongo_count, sqlite_count = await count_user_memories(str(interaction.user.id))
+    total = sqlite_count + (mongo_count or 0)
+    places = []
+    if mongo_count is not None:
+        places.append(f"MongoDB Atlas Vector Store ☁️: {mongo_count}")
+    if sqlite_count or mongo_count is None:
+        places.append(f"SQLite Cục bộ: {sqlite_count}")
+
+    user_ref = user_identity(interaction.user.id)
+    global_count = len(await _get_global_items())
+    global_line = f"\n\n🌐 Tri thức toàn cục: **{global_count}** đoạn." if global_count else ""
+    embed = discord.Embed(
+        title="📖 Khe Hở Ký Ức Của Yukari",
+        description=f"Yukari hiện đang cất giữ **{total}** mảnh ký ức về {user_ref}.\n\n*Nơi lưu trữ:*\n"
+                    + "\n".join(f"`{p}`" for p in places) + global_line,
+        color=0x8E5BBF,
+    )
+    await interaction.followup.send(embed=embed, ephemeral=True)
+
+
+@bot.tree.command(name="sukima_mode", description="(Chủ nhân/Admin) Bật hoặc tắt trạng thái ngủ đông của Yukari tại kênh này")
+@app_commands.describe(ngu_dong="True: Yukari sẽ ngủ (không trả lời); False: Thức giấc")
+async def slash_sukima_mode(interaction: discord.Interaction, ngu_dong: bool):
+    is_owner = await is_owner_user(interaction.user)
+    has_perm = interaction.permissions.manage_channels or is_owner
+    if not has_perm:
+        await interaction.response.send_message("❌ Cậu cần quyền Quản Lý Kênh để điều chỉnh trạng thái này.", ephemeral=True)
+        return
+
+    cid = interaction.channel_id
+    if ngu_dong:
+        sleeping_channels.add(cid)
+        msg = "💤 *Yukari khẽ ngáp dài sau chiếc quạt, buông mi mắt chìm vào giấc ngủ…* (Đã tắt phản hồi tại kênh này)."
+    else:
+        sleeping_channels.discard(cid)
+        msg = "🌸 *Một khe hở khẽ mở ra giữa không trung, đôi mắt tím bí hiểm mỉm cười nhìn quanh…* (Đã kích hoạt lại tại kênh này)."
+
+    await interaction.response.send_message(msg)
+
+
+@bot.tree.command(name="status", description="(Chủ nhân) Kiểm tra tình trạng hoạt động và tài nguyên của bot")
+@app_commands.check(_owner_only)
+async def slash_system_status(interaction: discord.Interaction):
+    await interaction.response.defer(ephemeral=True)
+    db_status = "MongoDB Atlas ☁️" if use_mongo else "SQLite Cục bộ 📁"
+    ai_status = f"Sẵn sàng ({len(GEMINI_MODELS)} models: {GEMINI_MODELS[0]}...)" if ai is not None else "Chưa khởi tạo ❌"
+    
+    judge_models_display = ", ".join(JUDGE_MODELS)
+    judge_status = f"Độc lập [{judge_models_display}]" if GEMINI_JUDGE_API_KEY else f"Main Key [{judge_models_display}]"
+
+    global_count = len(await _get_global_items())
+    active_locks = sum(1 for lock in _user_locks.values() if lock.locked())
+    latency = f"{bot.latency * 1000:.1f} ms" if bot.latency else "N/A"
+
+    desc = (
+        f"**Trạng thái Ranh giới Gensokyo**:\n\n"
+        f"📡 **Độ trễ Discord**: `{latency}`\n"
+        f"💾 **Cơ sở dữ liệu**: `{db_status}`\n"
+        f"🤖 **Mô hình đàm thoại**: `{ai_status}`\n"
+        f"⚖️ **Thẩm định cảm xúc**: `{judge_status}`\n"
+        f"🌐 **Global Cache**: `{global_count}` đoạn tri thức\n"
+        f"👥 **Chỉ dẫn riêng (Persona)**: `{len(_persona_cache['map'])}` người dùng\n"
+        f"🔒 **Khóa đang hoạt động**: `{active_locks}` tác vụ\n"
+        f"💤 **Kênh đang ngủ đông**: `{len(sleeping_channels)}` kênh\n"
+        f"🧵 **Tác vụ nền**: `{len(_bg_tasks)}` tasks"
+    )
+    embed = discord.Embed(title="⚙️ Trạng Thái Hệ Thống", description=desc, color=0x3498DB)
+    await interaction.followup.send(embed=embed, ephemeral=True)
+
+
+@bot.tree.command(name="sync", description="(Chủ nhân) Đồng bộ lệnh Slash tức thì")
+@app_commands.describe(pham_vi="Đồng bộ cho server này (ngay lập tức) hoặc toàn cầu")
+@app_commands.check(_owner_only)
+async def slash_sync_commands(interaction: discord.Interaction, pham_vi: Literal["server_nay", "toan_cau"] = "server_nay"):
+    await interaction.response.defer(ephemeral=True)
+    try:
+        if pham_vi == "server_nay" and interaction.guild is not None:
+            bot.tree.copy_global_to(guild=interaction.guild)
+            synced = await bot.tree.sync(guild=interaction.guild)
+            await interaction.followup.send(f"✅ Đã đồng bộ tức thì **{len(synced)}** lệnh vào server này.")
+        else:
+            synced = await bot.tree.sync()
+            await interaction.followup.send(f"🌍 Đã gửi yêu cầu đồng bộ toàn cầu **{len(synced)}** lệnh (có thể mất vài phút đến 1 giờ).")
+    except Exception as e:
+        log.exception("Lỗi /sync")
+        await interaction.followup.send(f"❌ Đồng bộ thất bại: {e}")
+
+
+# ==============================================================================
+# KHỞI CHẠY VÀ MAIN
 # ==============================================================================
 def run_bot():
     try:
@@ -2242,11 +2759,13 @@ def main():
     init_sqlite()
     init_mongo()
 
+    if not GEMINI_JUDGE_API_KEY:
+        log.warning("⚠️ GEMINI_JUDGE_API_KEY chưa được đặt — bot sẽ fallback dùng GEMINI_API_KEY chung.")
+    else:
+        log.info("⚖️ Hệ thống Emotion Judge đã kích hoạt với API key độc lập.")
+
     if not OWNER_IDS:
-        log.warning(
-            "⚠️ OWNER_IDS chưa được đặt — bot sẽ fallback dùng owner của Discord Application. "
-            "Nếu app thuộc Team, TOÀN BỘ team members đều có quyền owner!"
-        )
+        log.warning("⚠️ OWNER_IDS chưa được cấu hình rõ ràng.")
 
     if DISCORD_PROXY:
         log.info("🌐 Đang kết nối Discord qua proxy đã cấu hình.")
@@ -2256,3 +2775,4 @@ def main():
 
 if __name__ == "__main__":
     main()
+
