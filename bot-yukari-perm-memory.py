@@ -2197,7 +2197,11 @@ async def handle_yukari_message(message: discord.Message):
 
 @bot.event
 async def on_message(message: discord.Message):
+    if message.guild is None:  # Đây là DM
+        return
     if message.author.bot or message.is_system():
+        return
+    if message.author.id != ALLOWED_DM_USER_ID:
         return
 
     content = message.content or ""
@@ -2775,4 +2779,5 @@ def main():
 
 if __name__ == "__main__":
     main()
-
+
+
