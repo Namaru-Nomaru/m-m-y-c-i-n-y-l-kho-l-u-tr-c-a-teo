@@ -2199,9 +2199,8 @@ async def handle_yukari_message(message: discord.Message):
 
 @bot.event
 async def on_message(message: discord.Message):
-    if message.guild is None:  # Đây là DM
-        if message.author.id == ALLOWED_DM_USER_ID:
-            await handle_yukari_message(message)
+if message.guild is None and message.author.id == ALLOWED_DM_USER_ID:
+        await handle_yukari_message(message)
     content = message.content or ""
     ref = message.reference
     is_reply_to_yukari = (
